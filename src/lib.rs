@@ -14,6 +14,7 @@
 //!
 //! Tantivy is a search engine library.
 //! Think `Lucene`, but in Rust.
+//! Dense vector fields and exact knn search live in [`vector`] and [`query::KnnQuery`].
 //!
 //! ```rust
 //! # use std::path::Path;
@@ -205,6 +206,8 @@ pub mod schema;
 pub mod space_usage;
 pub mod store;
 pub mod termdict;
+/// Dense vector fields and exact knn search.
+pub mod vector;
 
 mod docset;
 mod reader;

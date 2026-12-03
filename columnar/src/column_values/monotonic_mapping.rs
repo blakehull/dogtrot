@@ -63,7 +63,8 @@ impl<T> From<T> for StrictlyMonotonicMappingInverter<T> {
 }
 
 impl<From, To, T> StrictlyMonotonicFn<To, From> for StrictlyMonotonicMappingInverter<T>
-where T: StrictlyMonotonicFn<From, To>
+where
+    T: StrictlyMonotonicFn<From, To>,
 {
     const IS_IDENTITY: bool = T::IS_IDENTITY;
 
@@ -93,7 +94,8 @@ impl<T> StrictlyMonotonicMappingToInternal<T> {
 
 impl<External: MonotonicallyMappableToU128, T: MonotonicallyMappableToU128>
     StrictlyMonotonicFn<External, u128> for StrictlyMonotonicMappingToInternal<T>
-where T: MonotonicallyMappableToU128
+where
+    T: MonotonicallyMappableToU128,
 {
     const IS_IDENTITY: bool = External::IS_IDENTITY;
 
@@ -110,7 +112,8 @@ where T: MonotonicallyMappableToU128
 
 impl<External: MonotonicallyMappableToU64, T: MonotonicallyMappableToU64>
     StrictlyMonotonicFn<External, u64> for StrictlyMonotonicMappingToInternal<T>
-where T: MonotonicallyMappableToU64
+where
+    T: MonotonicallyMappableToU64,
 {
     const IS_IDENTITY: bool = External::IS_IDENTITY;
 

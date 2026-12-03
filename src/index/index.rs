@@ -219,6 +219,13 @@ impl IndexBuilder {
         self
     }
 
+    /// Registers [`VectorPlugin`](crate::vector::VectorPlugin) so dense vector fields are stored
+    /// and searchable with [`KnnQuery`](crate::query::KnnQuery).
+    #[must_use]
+    pub fn with_vector_search(self) -> Self {
+        self.register_plugin(Arc::new(crate::vector::VectorPlugin))
+    }
+
     /// Creates a new index using the [`RamDirectory`].
     ///
     /// The index will be allocated in anonymous memory.
@@ -537,6 +544,15 @@ impl Index {
     /// deleting its files during garbage collection.
     pub fn register_plugin(&mut self, plugin: Arc<dyn SegmentPlugin>) {
         self.custom_plugins.push(plugin);
+    }
+
+    /// Re-registers [`VectorPlugin`](crate::vector::VectorPlugin) after [`Index::open`].
+    ///
+    /// Needed before further writes, merges, or garbage collection. Search with
+    /// [`KnnQuery`](crate::query::KnnQuery) only needs the on-disk `.vec` file, so it
+    /// works immediately after open.
+    pub fn register_vector_search(&mut self) {
+        self.register_plugin(Arc::new(crate::vector::VectorPlugin));
     }
 
     /// Accessor for the tokenizer manager.

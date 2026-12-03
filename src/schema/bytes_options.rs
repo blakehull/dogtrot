@@ -51,7 +51,9 @@ mod fast_field_bytes_options_serde {
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<StrColumnCodec>, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         let fast_codec = match WireFormat::deserialize(deserializer)? {
             WireFormat::IsEnabled(false) => None,
             WireFormat::IsEnabled(true) => Some(StrColumnCodec::Dictionary),

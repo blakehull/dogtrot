@@ -23,7 +23,8 @@ where
 }
 
 impl<'a, A> TermStreamerBuilder<'a, A, Vec<u8>>
-where A: Automaton
+where
+    A: Automaton,
 {
     pub(crate) fn new(fst_map: &'a TermDictionary, stream_builder: StreamBuilder<'a, A>) -> Self {
         TermStreamerBuilder {
@@ -148,7 +149,8 @@ where
 }
 
 impl<A> TermStreamer<'_, A, Vec<u8>>
-where A: Automaton
+where
+    A: Automaton,
 {
     /// Accesses the current key.
     ///

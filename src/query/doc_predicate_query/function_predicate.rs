@@ -7,7 +7,8 @@ use crate::DocId;
 /// Blanket [`SegmentDocPredicate`] implementation for any per-document
 /// function.
 impl<F> SegmentDocPredicate for F
-where F: Fn(DocId) -> bool + Send + Sync + 'static
+where
+    F: Fn(DocId) -> bool + Send + Sync + 'static,
 {
     fn eval(&mut self, doc_id: DocId) -> bool {
         (self)(doc_id)
