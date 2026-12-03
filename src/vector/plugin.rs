@@ -3,8 +3,11 @@ use std::any::Any;
 use common::TerminatingWrite;
 
 use super::codec::{encode_field, write_vector_segment, EncodedField};
+use super::hnsw::{build_hnsw_blob, write_hnsw_segment};
 use super::reader::VectorReader;
-use super::{le_bytes_to_f32_vec, vector_fields_in_schema, VectorOptions, VECTOR_EXTENSION};
+use super::{
+    le_bytes_to_f32_vec, vector_fields_in_schema, VectorOptions, HNSW_EXTENSION, VECTOR_EXTENSION,
+};
 use crate::index::SegmentComponent;
 use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
@@ -22,7 +25,7 @@ pub struct VectorPlugin;
 
 impl SegmentPlugin for VectorPlugin {
     fn extensions(&self) -> &[&str] {
-        &[VECTOR_EXTENSION]
+        &[VECTOR_EXTENSION, HNSW_EXTENSION]
     }
 
     fn create_writer(&self, ctx: &PluginWriterContext) -> crate::Result<Box<dyn PluginWriter>> {
@@ -42,26 +45,27 @@ impl SegmentPlugin for VectorPlugin {
             .collect::<crate::Result<_>>()?;
         let max_doc = ctx.doc_id_mapping.iter_old_doc_addrs().count() as u32;
         let mut encoded = Vec::with_capacity(field_opts.len());
+        let mut graphs = Vec::with_capacity(field_opts.len());
         for (field, options) in &field_opts {
-            encoded.push(merge_field(
+            let rows = merge_rows(
                 *field,
-                options,
                 &readers,
                 ctx.doc_id_mapping.iter_old_doc_addrs(),
                 max_doc,
-            ));
+            );
+            graphs.push((field.field_id(), build_hnsw_blob(options, &rows)?));
+            encoded.push(encode_field(field.field_id(), options, &rows, max_doc));
         }
-        write_plugin_file(ctx.target_segment, max_doc, &encoded)
+        write_plugin_files(ctx.target_segment, max_doc, &encoded, &graphs)
     }
 }
 
-fn merge_field(
+fn merge_rows(
     field: Field,
-    options: &VectorOptions,
     readers: &[VectorReader],
     mapping: impl Iterator<Item = crate::DocAddress>,
     max_doc: u32,
-) -> EncodedField {
+) -> Vec<Option<Vec<f32>>> {
     let mut rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(max_doc as usize);
     for old in mapping {
         let reader = &readers[old.segment_ord as usize];
@@ -73,7 +77,7 @@ fn merge_field(
         });
         rows.push(row);
     }
-    encode_field(field.field_id(), options, &rows, max_doc)
+    rows
 }
 
 struct VectorWriter {
@@ -144,6 +148,7 @@ impl PluginWriter for VectorWriter {
             None => rows.len() as u32,
         };
         let mut encoded = Vec::with_capacity(fields.len());
+        let mut graphs = Vec::with_capacity(fields.len());
         for (field_idx, (field, options)) in fields.iter().enumerate() {
             let mut ordered: Vec<Option<Vec<f32>>> = Vec::with_capacity(max_doc as usize);
             if let Some(mapping) = doc_id_map {
@@ -159,9 +164,10 @@ impl PluginWriter for VectorWriter {
                     ordered.push(row.get(field_idx).cloned().flatten());
                 }
             }
+            graphs.push((field.field_id(), build_hnsw_blob(options, &ordered)?));
             encoded.push(encode_field(field.field_id(), options, &ordered, max_doc));
         }
-        write_plugin_file(segment, max_doc, &encoded)
+        write_plugin_files(segment, max_doc, &encoded, &graphs)
     }
 
     fn mem_usage(&self) -> usize {
@@ -181,13 +187,17 @@ impl PluginWriter for VectorWriter {
     }
 }
 
-fn write_plugin_file(
+fn write_plugin_files(
     segment: &Segment,
     max_doc: u32,
     fields: &[EncodedField],
+    graphs: &[(u32, Vec<u8>)],
 ) -> crate::Result<()> {
     let mut write = segment.open_write(SegmentComponent::Custom(VECTOR_EXTENSION.to_string()))?;
     write_vector_segment(&mut write, max_doc, fields)?;
     TerminatingWrite::terminate(write)?;
+    let mut graph = segment.open_write(SegmentComponent::Custom(HNSW_EXTENSION.to_string()))?;
+    write_hnsw_segment(&mut graph, graphs)?;
+    TerminatingWrite::terminate(graph)?;
     Ok(())
 }

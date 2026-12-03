@@ -4,9 +4,12 @@
 //! [`SchemaBuilder::add_vector_field`](crate::schema::SchemaBuilder::add_vector_field), and search
 //! with [`KnnQuery`](crate::query::KnnQuery).
 //!
-//! Vectors are stored in a per-segment `.vec` file (one packed `f32` column per field). Search is
-//! exact cosine / dot / L2 over alive documents. Approximate search can replace the scan behind
-//! the same query API later.
+//! Each segment stores the original vectors in a `.vec` file and a [USearch] HNSW graph in a
+//! `.hnsw` file. The column is `f32` by default, or `f16` via [`VectorStorage`]. The graph is
+//! quantized on its own (int8 by default). Search walks the graph, then rescores those candidates
+//! against the column. Segments small enough to scan, and selective lexical filters, stay exact.
+//!
+//! [USearch]: https://github.com/unum-cloud/usearch
 //!
 //! ```
 //! use tantivy::collector::TopDocs;
@@ -44,6 +47,7 @@
 //! ```
 
 mod codec;
+pub(crate) mod hnsw;
 mod plugin;
 mod reader;
 
@@ -57,8 +61,23 @@ use crate::TantivyError;
 /// Custom field `type_name` consumed by [`VectorPlugin`].
 pub const VECTOR_TYPE_NAME: &str = "vec";
 
-/// Segment file extension written by [`VectorPlugin`].
+/// Segment file extension written by [`VectorPlugin`] for the exact vectors.
 pub const VECTOR_EXTENSION: &str = "vec";
+
+/// Segment file extension written by [`VectorPlugin`] for the HNSW graph.
+pub const HNSW_EXTENSION: &str = "hnsw";
+
+/// Below this many accepted documents, knn scores every candidate instead of walking HNSW.
+pub(crate) const EXACT_SCAN_MAX: usize = 4_096;
+
+/// Default number of neighbors [`crate::query::KnnQuery`] returns per segment.
+pub const DEFAULT_KNN_K: usize = 10;
+
+/// Default HNSW search beam. Wider finds better candidates and costs more.
+pub const DEFAULT_HNSW_EF: usize = 128;
+
+/// How many HNSW hits are exact-rescored for each neighbor kept.
+pub const DEFAULT_HNSW_OVERSAMPLE: usize = 4;
 
 /// Distance / similarity used to score a vector field.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -108,11 +127,106 @@ impl VectorMetric {
     }
 }
 
+/// Scalar type stored inside the HNSW graph.
+///
+/// The graph is what gets traversed at query time. The `.vec` column keeps the original vectors
+/// at [`VectorStorage`] width and rescores the candidates the graph returns. This setting trades
+/// graph memory and recall against build size. [`VectorQuantization::I8`] is the default
+/// because a hundred million 768-d vectors do not fit in RAM as `f32`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum VectorQuantization {
+    /// Full precision inside the graph.
+    F32,
+    /// Half precision inside the graph.
+    F16,
+    /// 8-bit scalar quantization inside the graph.
+    #[default]
+    I8,
+}
+
+impl VectorQuantization {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "f32" => Some(VectorQuantization::F32),
+            "f16" => Some(VectorQuantization::F16),
+            "i8" => Some(VectorQuantization::I8),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            VectorQuantization::F32 => "f32",
+            VectorQuantization::F16 => "f16",
+            VectorQuantization::I8 => "i8",
+        }
+    }
+}
+
+/// Scalar type stored in the `.vec` column.
+///
+/// That column is the rescore and merge source. It is separate from [`VectorQuantization`],
+/// which is the type inside the HNSW graph. [`TantivyDocument::add_vector`](crate::TantivyDocument::add_vector)
+/// still takes `f32`; the field narrows values when it writes the segment.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum VectorStorage {
+    /// 32-bit float.
+    #[default]
+    F32,
+    /// 16-bit float. Half the bytes of [`F32`](Self::F32).
+    ///
+    /// Components outside about ±65504 become infinity.
+    F16,
+}
+
+impl VectorStorage {
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(VectorStorage::F32),
+            1 => Some(VectorStorage::F16),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_code(self) -> u8 {
+        match self {
+            VectorStorage::F32 => 0,
+            VectorStorage::F16 => 1,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "f32" => Some(VectorStorage::F32),
+            "f16" => Some(VectorStorage::F16),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            VectorStorage::F32 => "f32",
+            VectorStorage::F16 => "f16",
+        }
+    }
+
+    pub(crate) fn width(self) -> usize {
+        match self {
+            VectorStorage::F32 => 4,
+            VectorStorage::F16 => 2,
+        }
+    }
+}
+
 /// Options for a dense vector field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorOptions {
     dim: u32,
     metric: VectorMetric,
+    storage: VectorStorage,
+    quantization: VectorQuantization,
+    connectivity: u32,
+    ef_construction: u32,
 }
 
 impl VectorOptions {
@@ -128,6 +242,10 @@ impl VectorOptions {
         VectorOptions {
             dim,
             metric: VectorMetric::Cosine,
+            storage: VectorStorage::F32,
+            quantization: VectorQuantization::I8,
+            connectivity: 16,
+            ef_construction: 128,
         }
     }
 
@@ -135,6 +253,54 @@ impl VectorOptions {
     #[must_use]
     pub fn metric(mut self, metric: VectorMetric) -> Self {
         self.metric = metric;
+        self
+    }
+
+    /// Sets the scalar type stored in the `.vec` column.
+    ///
+    /// This is the rescore and merge source. [`VectorStorage::F32`] is the default.
+    /// [`VectorStorage::F16`] stores half as many bytes. The HNSW graph uses
+    /// [`quantization`](Self::quantization) instead.
+    #[must_use]
+    pub fn storage(mut self, storage: VectorStorage) -> Self {
+        self.storage = storage;
+        self
+    }
+
+    /// Sets the scalar type stored in the HNSW graph.
+    ///
+    /// The `.vec` column keeps its own [`VectorStorage`] width for rescoring.
+    /// [`VectorQuantization::I8`] is the default graph type.
+    #[must_use]
+    pub fn quantization(mut self, quantization: VectorQuantization) -> Self {
+        self.quantization = quantization;
+        self
+    }
+
+    /// Sets HNSW connectivity (`M`), the number of neighbors linked to each node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `connectivity` is 0.
+    #[must_use]
+    pub fn connectivity(mut self, connectivity: u32) -> Self {
+        assert!(connectivity > 0, "hnsw connectivity must be greater than 0");
+        self.connectivity = connectivity;
+        self
+    }
+
+    /// Sets HNSW `ef_construction`, the beam width used while inserting vectors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ef_construction` is 0.
+    #[must_use]
+    pub fn ef_construction(mut self, ef_construction: u32) -> Self {
+        assert!(
+            ef_construction > 0,
+            "hnsw ef_construction must be greater than 0"
+        );
+        self.ef_construction = ef_construction;
         self
     }
 
@@ -148,10 +314,34 @@ impl VectorOptions {
         self.metric
     }
 
+    /// Scalar type of the `.vec` column.
+    pub fn storage_kind(&self) -> VectorStorage {
+        self.storage
+    }
+
+    /// Scalar quantization of the HNSW graph.
+    pub fn quantization_kind(&self) -> VectorQuantization {
+        self.quantization
+    }
+
+    /// HNSW connectivity (`M`).
+    pub fn connectivity_m(&self) -> u32 {
+        self.connectivity
+    }
+
+    /// HNSW construction beam width.
+    pub fn ef_construction_width(&self) -> u32 {
+        self.ef_construction
+    }
+
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "dim": self.dim,
             "metric": self.metric.as_str(),
+            "storage": self.storage.as_str(),
+            "quantization": self.quantization.as_str(),
+            "connectivity": self.connectivity,
+            "ef_construction": self.ef_construction,
         })
     }
 
@@ -184,10 +374,65 @@ impl VectorOptions {
                 })?
             }
         };
+        let storage = match params.get("storage") {
+            None => VectorStorage::F32,
+            Some(value) => {
+                let name = value.as_str().ok_or_else(|| {
+                    TantivyError::InvalidArgument(
+                        "vector field `storage` must be a string".to_string(),
+                    )
+                })?;
+                VectorStorage::from_name(name).ok_or_else(|| {
+                    TantivyError::InvalidArgument(format!(
+                        "unknown vector storage `{name}`, expected f32 or f16"
+                    ))
+                })?
+            }
+        };
+        let quantization = match params.get("quantization") {
+            None => VectorQuantization::I8,
+            Some(value) => {
+                let name = value.as_str().ok_or_else(|| {
+                    TantivyError::InvalidArgument(
+                        "vector field `quantization` must be a string".to_string(),
+                    )
+                })?;
+                VectorQuantization::from_name(name).ok_or_else(|| {
+                    TantivyError::InvalidArgument(format!(
+                        "unknown vector quantization `{name}`, expected f32, f16, or i8"
+                    ))
+                })?
+            }
+        };
+        let connectivity = json_u32(params, "connectivity", 16)?;
+        let ef_construction = json_u32(params, "ef_construction", 128)?;
+        if connectivity == 0 || ef_construction == 0 {
+            return Err(TantivyError::InvalidArgument(
+                "hnsw connectivity and ef_construction must be greater than 0".to_string(),
+            ));
+        }
         Ok(VectorOptions {
             dim: dim as u32,
             metric,
+            storage,
+            quantization,
+            connectivity,
+            ef_construction,
         })
+    }
+}
+
+fn json_u32(params: &serde_json::Value, key: &str, default: u32) -> crate::Result<u32> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(value) => {
+            let parsed = value.as_u64().ok_or_else(|| {
+                TantivyError::InvalidArgument(format!("vector field `{key}` must be an integer"))
+            })?;
+            u32::try_from(parsed).map_err(|_| {
+                TantivyError::InvalidArgument(format!("vector field `{key}` is out of range"))
+            })
+        }
     }
 }
 
@@ -252,8 +497,9 @@ impl SchemaBuilder {
 impl crate::TantivyDocument {
     /// Adds a dense `f32` vector to a vector field.
     ///
-    /// The slice is stored as little-endian bytes. [`VectorPlugin`] checks the length against
-    /// the field's configured dimension at index time.
+    /// The slice is stored on the document as little-endian `f32` bytes. At commit, the segment
+    /// column uses the field's [`VectorStorage`] (`f32` or `f16`). [`VectorPlugin`] checks the
+    /// length against the field's configured dimension at index time.
     pub fn add_vector(&mut self, field: crate::schema::Field, vector: &[f32]) {
         self.add_custom(field, &f32_slice_to_le_bytes(vector));
     }
@@ -505,9 +751,47 @@ mod tests {
 
     #[test]
     fn test_vector_options_json_roundtrip() {
-        let options = VectorOptions::new(768).metric(VectorMetric::L2);
+        let options = VectorOptions::new(768)
+            .metric(VectorMetric::L2)
+            .storage(VectorStorage::F16);
         let parsed = VectorOptions::from_params(&options.to_json()).unwrap();
         assert_eq!(parsed, options);
+
+        let mut json = options.to_json();
+        json.as_object_mut().unwrap().remove("storage");
+        let parsed = VectorOptions::from_params(&json).unwrap();
+        assert_eq!(parsed.storage_kind(), VectorStorage::F32);
+    }
+
+    #[test]
+    fn test_knn_f16_storage() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let embedding = schema_builder.add_vector_field(
+            "embedding",
+            VectorOptions::new(2).storage(VectorStorage::F16),
+        );
+        let schema = schema_builder.build();
+        let index = Index::builder()
+            .schema(schema)
+            .with_vector_search()
+            .create_in_ram()?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        let mut near = TantivyDocument::new();
+        near.add_vector(embedding, &[1.0, 0.0]);
+        writer.add_document(near)?;
+        let mut far = TantivyDocument::new();
+        far.add_vector(embedding, &[0.0, 1.0]);
+        writer.add_document(far)?;
+        writer.commit()?;
+
+        let searcher = index.reader()?.searcher();
+        let top = searcher.search(
+            &KnnQuery::new(embedding, vec![1.0, 0.0]),
+            &TopDocs::with_limit(1).order_by_score(),
+        )?;
+        assert_eq!(top[0].1.doc_id, 0);
+        assert!(top[0].0 > 0.99);
+        Ok(())
     }
 
     #[test]
@@ -693,6 +977,50 @@ mod tests {
         )?;
         let doc: TantivyDocument = searcher.doc(top[0].1)?;
         assert_eq!(doc.get_first(id).and_then(|v| v.as_str()), Some("b"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_hnsw_finds_planted_neighbor() -> crate::Result<()> {
+        // Past EXACT_SCAN_MAX so this walks the USearch graph instead of scoring everyone.
+        let n = crate::vector::EXACT_SCAN_MAX + 64;
+        let mut schema_builder = Schema::builder();
+        let id = schema_builder.add_text_field("id", STRING | STORED);
+        let embedding = schema_builder.add_vector_field("embedding", 8);
+        let schema = schema_builder.build();
+        let index = Index::builder()
+            .schema(schema)
+            .with_vector_search()
+            .create_in_ram()?;
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        let query = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for doc_id in 0..n {
+            let mut vector = vec![0.0f32; 8];
+            vector[doc_id % 8] = 1.0;
+            vector[(doc_id + 1) % 8] = 0.3;
+            if doc_id == 1234 {
+                vector.copy_from_slice(&query);
+            }
+            let mut doc = TantivyDocument::new();
+            doc.add_text(id, if doc_id == 1234 { "planted" } else { "other" });
+            doc.add_vector(embedding, &vector);
+            writer.add_document(doc)?;
+        }
+        writer.commit()?;
+
+        let searcher = index.reader()?.searcher();
+        let top = searcher.search(
+            &KnnQuery::new(embedding, query.to_vec()).with_k(5),
+            &TopDocs::with_limit(1).order_by_score(),
+        )?;
+        let doc: TantivyDocument = searcher.doc(top[0].1)?;
+        assert_eq!(
+            doc.get_first(id).and_then(|value| value.as_str()),
+            Some("planted"),
+            "score {}",
+            top[0].0
+        );
+        assert!(top[0].0 > 0.99, "score {}", top[0].0);
         Ok(())
     }
 }

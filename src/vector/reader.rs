@@ -1,5 +1,9 @@
+use common::OwnedBytes;
+
 use super::codec::{read_vector_segment, VectorColumn, VectorSegment};
-use super::VECTOR_EXTENSION;
+use super::hnsw::{read_hnsw_segment, HnswSegment};
+use super::{HNSW_EXTENSION, VECTOR_EXTENSION};
+use crate::directory::error::OpenReadError;
 use crate::index::{SegmentComponent, SegmentReader};
 use crate::schema::Field;
 use crate::TantivyError;
@@ -8,6 +12,7 @@ use crate::TantivyError;
 #[derive(Clone)]
 pub struct VectorReader {
     inner: VectorSegment,
+    hnsw: HnswSegment,
 }
 
 impl VectorReader {
@@ -22,7 +27,13 @@ impl VectorReader {
             })?;
         let bytes = file.read_bytes()?;
         let inner = read_vector_segment(bytes)?;
-        Ok(VectorReader { inner })
+        let hnsw =
+            match segment_reader.open_read(SegmentComponent::Custom(HNSW_EXTENSION.to_string())) {
+                Ok(file) => read_hnsw_segment(file.read_bytes()?)?,
+                Err(OpenReadError::FileDoesNotExist(_)) => HnswSegment::empty(),
+                Err(err) => return Err(err.into()),
+            };
+        Ok(VectorReader { inner, hnsw })
     }
 
     /// Highest document id in the segment plus one.
@@ -33,5 +44,10 @@ impl VectorReader {
     /// Column for `field`, if present in this segment.
     pub fn column(&self, field: Field) -> Option<&VectorColumn> {
         self.inner.column(field)
+    }
+
+    /// Serialized HNSW graph for `field`, if this segment built one.
+    pub(crate) fn hnsw(&self, field: Field) -> Option<&OwnedBytes> {
+        self.hnsw.column(field)
     }
 }

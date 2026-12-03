@@ -9,20 +9,23 @@ _|"""""|_|"""""|_|"""""|_|"""""|_|"""""|_|"""""|_|"""""|
 
 Dogtrot is a fork of tantivy that does vector search.
 
-The crate is still `tantivy`. Enable the plugin, declare a vector field, and search with `KnnQuery`.
+The crate is still `tantivy`. Each segment keeps the original vectors in a `.vec` file and a [USearch] HNSW graph in a `.hnsw` file. The column is the rescore and merge source. It is `f32` by default, or `f16` if you set that storage type, and that width is separate from the graph. The graph is int8 by default so a large collection stays memory-mappable. Search walks the graph, then rescores those candidates against the column. Segments of a few thousand documents, and a lexical filter that narrows the set that far, are scored from the column directly.
 
 ```rust
 use tantivy::collector::TopDocs;
 use tantivy::query::KnnQuery;
 use tantivy::schema::{Schema, STORED, TEXT};
-use tantivy::vector::{VectorMetric, VectorOptions};
+use tantivy::vector::{VectorMetric, VectorOptions, VectorQuantization, VectorStorage};
 use tantivy::{Index, IndexWriter, TantivyDocument};
 
 let mut schema_builder = Schema::builder();
 let title = schema_builder.add_text_field("title", TEXT | STORED);
 let embedding = schema_builder.add_vector_field(
     "embedding",
-    VectorOptions::new(2).metric(VectorMetric::Cosine),
+    VectorOptions::new(768)
+        .metric(VectorMetric::Cosine)          // or Dot, L2
+        .storage(VectorStorage::F16)           // .vec column; default is F32
+        .quantization(VectorQuantization::I8), // graph; or F16, F32
 );
 let schema = schema_builder.build();
 
@@ -34,24 +37,37 @@ let index = Index::builder()
 let mut writer: IndexWriter = index.writer(50_000_000)?;
 let mut doc = TantivyDocument::new();
 doc.add_text(title, "east");
-doc.add_vector(embedding, &[1.0, 0.0]);
+doc.add_vector(embedding, &embedding_768);
 writer.add_document(doc)?;
 writer.commit()?;
 
 let searcher = index.reader()?.searcher();
 let hits = searcher.search(
-    &KnnQuery::new(embedding, vec![0.9, 0.1]),
+    &KnnQuery::new(embedding, query_768)
+        .with_k(10)    // neighbors returned per segment
+        .with_ef(128), // HNSW beam; wider is slower and recalls more
     &TopDocs::with_limit(10).order_by_score(),
 )?;
 ```
 
-Restrict knn to a lexical match with `KnnQuery::with_filter`. Metrics are cosine (default), inner product (`VectorMetric::Dot`), and negative squared L2 (`VectorMetric::L2`). Search is exact over alive documents.
+`with_k` defaults to 10, `with_ef` to 128, and `with_oversample` to 4 (how many graph hits are exact-rescored for each neighbor kept). `TopDocs` still picks the global top across segments.
 
-After `Index::open`, call `index.register_vector_search()` before further writes, merges, or garbage collection. Search still works from the on-disk `.vec` file without that.
+Restrict the walk to a lexical match with `KnnQuery::with_filter`. The filter only decides membership. Scores stay vector similarity.
+
+```rust
+let hits = searcher.search(
+    &KnnQuery::new(embedding, query_768).with_filter(lexical_query),
+    &TopDocs::with_limit(10).order_by_score(),
+)?;
+```
+
+After `Index::open`, call `index.register_vector_search()` before further writes, merges, or garbage collection. Search itself only needs the segment files.
 
 ```sh
 cargo run --example vector_search
 ```
+
+[USearch]: https://github.com/unum-cloud/usearch
 
 ---
 

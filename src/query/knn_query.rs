@@ -1,29 +1,36 @@
 use std::fmt;
 
+use common::{BitSet, OwnedBytes};
+
 use crate::docset::TERMINATED;
 use crate::index::{SegmentId, SegmentReader};
-use crate::query::all_query::AllScorer;
 use crate::query::explanation::does_not_match;
 use crate::query::{EnableScoring, Explanation, Query, Scorer, Weight};
 use crate::schema::{Field, FieldType};
+use crate::vector::hnsw::search_knn;
 use crate::vector::{
-    vector_fields_in_schema, VectorColumn, VectorMetric, VectorReader, VECTOR_TYPE_NAME,
+    vector_fields_in_schema, VectorColumn, VectorMetric, VectorReader, DEFAULT_HNSW_EF,
+    DEFAULT_HNSW_OVERSAMPLE, DEFAULT_KNN_K, VECTOR_TYPE_NAME,
 };
 use crate::{DocId, DocSet, Score, TantivyError};
 
-/// Exact k-nearest-neighbor query over a dense vector field.
+/// k-nearest-neighbor query over a dense vector field.
 ///
-/// The query matches every document that stored a vector on the field (and, if a filter is set,
-/// that also matches the filter). Scores are cosine similarity, inner product, or negative
-/// squared L2, according to the field's [`VectorMetric`].
+/// Each segment walks a USearch HNSW graph, then rescores those candidates with the field's
+/// exact metric (cosine, inner product, or negative squared L2). Segments with at most a few
+/// thousand accepted documents are scored exactly instead.
 ///
-/// Use [`TopDocs`](crate::collector::TopDocs) to keep the closest documents. Combine with a
-/// lexical query via [`with_filter`](Self::with_filter) to restrict the candidate set.
+/// [`with_k`](Self::with_k) is how many neighbors come back from each segment. [`TopDocs`](crate::collector::TopDocs)
+/// still picks the global top. A lexical query passed to [`with_filter`](Self::with_filter)
+/// only decides membership.
 ///
 /// Requires [`VectorPlugin`](crate::vector::VectorPlugin) to be registered on the index.
 pub struct KnnQuery {
     field: Field,
     vector: Vec<f32>,
+    k: usize,
+    ef: usize,
+    oversample: usize,
     filter: Option<Box<dyn Query>>,
 }
 
@@ -32,6 +39,9 @@ impl Clone for KnnQuery {
         KnnQuery {
             field: self.field,
             vector: self.vector.clone(),
+            k: self.k,
+            ef: self.ef,
+            oversample: self.oversample,
             filter: self.filter.as_ref().map(|query| query.box_clone()),
         }
     }
@@ -39,17 +49,59 @@ impl Clone for KnnQuery {
 
 impl KnnQuery {
     /// Creates a knn query over `field` with the given query vector.
+    ///
+    /// Returns [`DEFAULT_KNN_K`](crate::vector::DEFAULT_KNN_K) neighbors per segment.
     pub fn new(field: Field, vector: Vec<f32>) -> Self {
         KnnQuery {
             field,
             vector,
+            k: DEFAULT_KNN_K,
+            ef: DEFAULT_HNSW_EF,
+            oversample: DEFAULT_HNSW_OVERSAMPLE,
             filter: None,
         }
+    }
+
+    /// How many neighbors to return from each segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `k` is 0.
+    #[must_use]
+    pub fn with_k(mut self, k: usize) -> Self {
+        assert!(k > 0, "knn k must be greater than 0");
+        self.k = k;
+        self
+    }
+
+    /// HNSW search beam. Larger values raise recall and latency.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ef` is 0.
+    #[must_use]
+    pub fn with_ef(mut self, ef: usize) -> Self {
+        assert!(ef > 0, "hnsw ef must be greater than 0");
+        self.ef = ef;
+        self
+    }
+
+    /// How many graph hits are exact-rescored for each neighbor kept.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `oversample` is 0.
+    #[must_use]
+    pub fn with_oversample(mut self, oversample: usize) -> Self {
+        assert!(oversample > 0, "hnsw oversample must be greater than 0");
+        self.oversample = oversample;
+        self
     }
 
     /// Restricts candidates to documents matching `filter`.
     ///
     /// The filter only decides membership; scores come from vector similarity.
+    /// A selective filter is scanned exactly.
     #[must_use]
     pub fn with_filter(mut self, filter: Box<dyn Query>) -> Self {
         self.filter = Some(filter);
@@ -72,6 +124,9 @@ impl fmt::Debug for KnnQuery {
         f.debug_struct("KnnQuery")
             .field("field", &self.field)
             .field("dim", &self.vector.len())
+            .field("k", &self.k)
+            .field("ef", &self.ef)
+            .field("oversample", &self.oversample)
             .field("filter", &self.filter)
             .finish()
     }
@@ -113,21 +168,25 @@ impl Query for KnnQuery {
             Some(filter) => Some(filter.weight(enable_scoring.scoring_disabled())?),
             None => None,
         };
-        let mut columns = Vec::with_capacity(searcher.segment_readers().len());
+        let mut segments = Vec::with_capacity(searcher.segment_readers().len());
         for reader in searcher.segment_readers() {
             let vector_reader = VectorReader::open(reader)?;
-            columns.push((
-                reader.segment_id(),
-                vector_reader.column(self.field).cloned(),
-            ));
+            segments.push(SegmentVectors {
+                segment_id: reader.segment_id(),
+                max_doc: vector_reader.max_doc(),
+                column: vector_reader.column(self.field).cloned(),
+                hnsw: vector_reader.hnsw(self.field).cloned(),
+            });
         }
         Ok(Box::new(KnnWeight {
-            field: self.field,
             vector: self.vector.clone(),
             query_norm: l2_norm(&self.vector),
+            k: self.k,
+            ef: self.ef,
+            oversample: self.oversample,
             metric: declared.metric_kind(),
             filter_weight,
-            columns,
+            segments,
         }))
     }
 }
@@ -136,39 +195,69 @@ fn l2_norm(vector: &[f32]) -> f32 {
     vector.iter().map(|value| value * value).sum::<f32>().sqrt()
 }
 
+struct SegmentVectors {
+    segment_id: SegmentId,
+    max_doc: u32,
+    column: Option<VectorColumn>,
+    hnsw: Option<OwnedBytes>,
+}
+
 struct KnnWeight {
-    field: Field,
     vector: Vec<f32>,
     query_norm: f32,
+    k: usize,
+    ef: usize,
+    oversample: usize,
     metric: VectorMetric,
     filter_weight: Option<Box<dyn Weight>>,
-    columns: Vec<(SegmentId, Option<VectorColumn>)>,
+    segments: Vec<SegmentVectors>,
 }
 
 impl Weight for KnnWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> crate::Result<Box<dyn Scorer>> {
-        let Some(column) = self
-            .columns
+        let Some(segment) = self
+            .segments
             .iter()
-            .find(|(segment_id, _)| *segment_id == reader.segment_id())
-            .and_then(|(_, column)| column.clone())
+            .find(|segment| segment.segment_id == reader.segment_id())
         else {
             return Ok(Box::new(crate::query::EmptyScorer));
         };
-        let inner: Box<dyn Scorer> = match &self.filter_weight {
-            Some(filter) => filter.scorer(reader, 1.0)?,
-            None => Box::new(AllScorer::new(reader.max_doc())),
+        let Some(column) = segment.column.clone() else {
+            return Ok(Box::new(crate::query::EmptyScorer));
         };
-        let mut scorer = KnnScorer {
-            inner,
-            column,
-            query: self.vector.clone(),
-            query_norm: self.query_norm,
-            boost,
-            doc: TERMINATED,
+        let allowed = match &self.filter_weight {
+            Some(filter) => {
+                let mut scorer = filter.scorer(reader, 1.0)?;
+                let mut allowed = BitSet::with_max_value(segment.max_doc);
+                let mut doc = scorer.doc();
+                while doc != TERMINATED && doc < segment.max_doc {
+                    allowed.insert(doc);
+                    doc = scorer.advance();
+                }
+                Some(allowed)
+            }
+            None => None,
         };
-        scorer.skip_to_vector(true);
-        Ok(Box::new(scorer))
+        let hits = search_knn(
+            &column,
+            segment.hnsw.as_ref(),
+            &self.vector,
+            self.query_norm,
+            self.k,
+            self.ef,
+            self.oversample,
+            segment.max_doc,
+            reader.alive_bitset(),
+            allowed.as_ref(),
+        )?;
+        let mut scored = Vec::with_capacity(hits.len());
+        for (doc, score) in hits {
+            scored.push((doc, score * boost));
+        }
+        Ok(Box::new(KnnScorer {
+            hits: scored,
+            cursor: 0,
+        }))
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> crate::Result<Explanation> {
@@ -178,74 +267,58 @@ impl Weight for KnnWeight {
         }
         let score = scorer.score();
         Ok(Explanation::new_with_string(
-            format!("Knn {:?} on field {:?}", self.metric, self.field),
+            format!("Knn {:?}", self.metric),
             score,
         ))
     }
 }
 
 struct KnnScorer {
-    inner: Box<dyn Scorer>,
-    column: VectorColumn,
-    query: Vec<f32>,
-    query_norm: f32,
-    boost: Score,
-    doc: DocId,
+    /// Hits in ascending doc id order.
+    hits: Vec<(DocId, Score)>,
+    cursor: usize,
 }
 
 impl KnnScorer {
-    fn skip_to_vector(&mut self, include_current: bool) -> DocId {
-        let mut doc = if include_current {
-            self.inner.doc()
-        } else {
-            self.inner.advance()
-        };
-        while doc != TERMINATED {
-            if self.column.has_vector(doc) {
-                self.doc = doc;
-                return doc;
-            }
-            doc = self.inner.advance();
-        }
-        self.doc = TERMINATED;
-        TERMINATED
+    fn current(&self) -> DocId {
+        self.hits
+            .get(self.cursor)
+            .map(|(doc, _)| *doc)
+            .unwrap_or(TERMINATED)
     }
 }
 
 impl DocSet for KnnScorer {
     fn advance(&mut self) -> DocId {
-        self.skip_to_vector(false)
+        if self.cursor < self.hits.len() {
+            self.cursor += 1;
+        }
+        self.current()
     }
 
     fn seek(&mut self, target: DocId) -> DocId {
-        let inner_doc = self.inner.seek(target);
-        if inner_doc == TERMINATED {
-            self.doc = TERMINATED;
-            return TERMINATED;
+        if self.current() < target {
+            let tail = self.cursor.min(self.hits.len());
+            let offset = self.hits[tail..].partition_point(|(doc, _)| *doc < target);
+            self.cursor = tail + offset;
         }
-        if self.column.has_vector(inner_doc) {
-            self.doc = inner_doc;
-            return inner_doc;
-        }
-        self.skip_to_vector(false)
+        self.current()
     }
 
     fn doc(&self) -> DocId {
-        self.doc
+        self.current()
     }
 
     fn size_hint(&self) -> u32 {
-        self.inner.size_hint()
+        self.hits.len().saturating_sub(self.cursor) as u32
     }
 }
 
 impl Scorer for KnnScorer {
     fn score(&mut self) -> Score {
-        if self.doc == TERMINATED {
-            return 0.0;
-        }
-        self.column
-            .similarity(self.doc, &self.query, self.query_norm)
-            * self.boost
+        self.hits
+            .get(self.cursor)
+            .map(|(_, score)| *score)
+            .unwrap_or(0.0)
     }
 }
